@@ -5,18 +5,28 @@
 #include <PubSubClient.h>
 #include <Adafruit_SHT4x.h>
 #include <Adafruit_NeoPixel.h>
+#include <Adafruit_PM25AQI.h>
+#include <Adafruit_LPS2X.h>
 
 #include "config.h"
 
 namespace {
 Adafruit_SHT4x sht4;
+Adafruit_PM25AQI pm25;
+Adafruit_LPS25 lps25;
 WiFiClient wifi_client;
 WiFiClientSecure wifi_client_secure;
 PubSubClient mqtt_client(wifi_client);
 Adafruit_NeoPixel status_pixel(NEOPIXEL_NUM, PIN_NEOPIXEL, NEO_GRB + NEO_KHZ800);
 bool sensor_ready = false;
+bool pm_ready = false;
+bool lps_ready = false;
 unsigned long last_sensor_attempt_ms = 0;
 const unsigned long sensor_retry_ms = 5000;
+unsigned long last_pm_attempt_ms = 0;
+const unsigned long pm_retry_ms = 5000;
+unsigned long last_lps_attempt_ms = 0;
+const unsigned long lps_retry_ms = 5000;
 unsigned long both_ready_since_ms = 0;
 unsigned long last_heartbeat_update_ms = 0;
 uint8_t last_heartbeat_brightness = 0;
@@ -30,6 +40,10 @@ enum class LedMode {
 
 LedMode led_mode = LedMode::Boot;
 LedMode last_led_mode = LedMode::Boot;
+
+constexpr const char kSht4xTag[] = "sht4x";
+constexpr const char kPm25Tag[] = "pmsa003i";
+constexpr const char kLps25Tag[] = "lps25";
 
 unsigned long last_publish_ms = 0;
 const unsigned long publish_interval_ms =
@@ -46,10 +60,10 @@ String strip_slashes(const char *value) {
   return trimmed;
 }
 
-String make_topic(const char *sensor_type) {
+String make_topic(const char *sensor_tag, const char *measurement) {
   String prefix = strip_slashes(SENSOR_PREFIX);
   String location = strip_slashes(LOCATION);
-  return prefix + "/" + location + "/" + sensor_type;
+  return prefix + "/" + location + "/" + String(sensor_tag) + "_" + measurement;
 }
 
 bool has_value(const char *value) {
@@ -71,6 +85,26 @@ bool init_sensor() {
   return false;
 }
 
+bool init_pm25() {
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    if (pm25.begin_I2C(&Wire)) {
+      return true;
+    }
+    delay(200);
+  }
+  return false;
+}
+
+bool init_lps25() {
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    if (lps25.begin_I2C()) {
+      return true;
+    }
+    delay(200);
+  }
+  return false;
+}
+
 void ensure_sensor() {
   if (sensor_ready) {
     return;
@@ -83,6 +117,34 @@ void ensure_sensor() {
   last_sensor_attempt_ms = now;
 
   sensor_ready = init_sensor();
+}
+
+void ensure_pm25() {
+  if (pm_ready) {
+    return;
+  }
+
+  unsigned long now = millis();
+  if (now - last_pm_attempt_ms < pm_retry_ms) {
+    return;
+  }
+  last_pm_attempt_ms = now;
+
+  pm_ready = init_pm25();
+}
+
+void ensure_lps25() {
+  if (lps_ready) {
+    return;
+  }
+
+  unsigned long now = millis();
+  if (now - last_lps_attempt_ms < lps_retry_ms) {
+    return;
+  }
+  last_lps_attempt_ms = now;
+
+  lps_ready = init_lps25();
 }
 
 void connect_wifi() {
@@ -150,14 +212,50 @@ bool publish_reading() {
   snprintf(temp_payload, sizeof(temp_payload), "%.2f", temperature.temperature);
   snprintf(humidity_payload, sizeof(humidity_payload), "%.2f", humidity.relative_humidity);
 
-  String temp_topic = make_topic("temp");
-  String humidity_topic = make_topic("humidity");
+  String temp_topic = make_topic(kSht4xTag, "temp_°c");
+  String humidity_topic = make_topic(kSht4xTag, "rh_%");
 
   bool temp_ok = mqtt_client.publish(temp_topic.c_str(), temp_payload);
   bool humidity_ok = mqtt_client.publish(humidity_topic.c_str(), humidity_payload);
   if (!temp_ok || !humidity_ok) {
     mqtt_client.disconnect();
     return false;
+  }
+
+  if (pm_ready) {
+    PM25_AQI_Data data;
+    if (pm25.read(&data)) {
+      char pm25_payload[16];
+      snprintf(pm25_payload, sizeof(pm25_payload), "%u", data.pm25_standard);
+      String pm25_topic = make_topic(kPm25Tag, "pm25_µgm3");
+      if (!mqtt_client.publish(pm25_topic.c_str(), pm25_payload)) {
+        mqtt_client.disconnect();
+        return false;
+      }
+    } else {
+      pm_ready = false;
+    }
+  }
+
+  if (lps_ready) {
+    sensors_event_t pressure_event;
+    sensors_event_t temp_event;
+    if (lps25.getEvent(&pressure_event, &temp_event)) {
+      char pressure_payload[16];
+      char temp_payload_lps[16];
+      snprintf(pressure_payload, sizeof(pressure_payload), "%.2f", pressure_event.pressure);
+      snprintf(temp_payload_lps, sizeof(temp_payload_lps), "%.2f", temp_event.temperature);
+
+      String pressure_topic = make_topic(kLps25Tag, "pressure_hpa");
+      String temp_topic_lps = make_topic(kLps25Tag, "temp_°c");
+      if (!mqtt_client.publish(pressure_topic.c_str(), pressure_payload) ||
+          !mqtt_client.publish(temp_topic_lps.c_str(), temp_payload_lps)) {
+        mqtt_client.disconnect();
+        return false;
+      }
+    } else {
+      lps_ready = false;
+    }
   }
 
   return true;
@@ -244,6 +342,8 @@ void setup() {
 
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
   sensor_ready = init_sensor();
+  pm_ready = init_pm25();
+  lps_ready = init_lps25();
 
   if (MQTT_USE_SSL) {
     wifi_client_secure.setInsecure();
@@ -268,6 +368,8 @@ void loop() {
   }
 
   ensure_sensor();
+  ensure_pm25();
+  ensure_lps25();
   mqtt_client.loop();
   update_status_led();
 
