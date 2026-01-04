@@ -1,0 +1,5 @@
+.pio/
+.vscode/
+.idea/
+*.iml
+include/config.h
