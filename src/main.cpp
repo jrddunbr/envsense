@@ -22,6 +22,7 @@ PubSubClient mqtt_client(wifi_client);
 Adafruit_NeoPixel status_pixel(NEOPIXEL_NUM, PIN_NEOPIXEL, NEO_GRB + NEO_KHZ800);
 bool sensor_ready = false;
 bool pm_ready = false;
+uint8_t pm_read_failures = 0;
 bool lps_ready = false;
 bool as7341_ready = false;
 unsigned long last_sensor_attempt_ms = 0;
@@ -32,6 +33,15 @@ unsigned long last_lps_attempt_ms = 0;
 const unsigned long lps_retry_ms = 5000;
 unsigned long last_as7341_attempt_ms = 0;
 const unsigned long as7341_retry_ms = 5000;
+unsigned long last_flicker_sample_ms = 0;
+const unsigned long flicker_measurement_interval_ms = 15000;
+unsigned long last_as7341_spectral_sample_ms = 0;
+const unsigned long as7341_spectral_sample_interval_ms = 2000;
+bool as7341_has_spectral_cache = false;
+uint16_t flicker_hz_cache = 0;
+bool flicker_valid_cache = false;
+bool flicker_has_measurement = false;
+unsigned long flicker_measured_ms = 0;
 unsigned long both_ready_since_ms = 0;
 unsigned long last_heartbeat_update_ms = 0;
 uint8_t last_heartbeat_brightness = 0;
@@ -68,10 +78,15 @@ const As7341Channel kAs7341Channels[] = {
     {AS7341_CHANNEL_CLEAR, "clear_counts"},
     {AS7341_CHANNEL_NIR, "nir_counts"},
 };
+constexpr size_t kAs7341ChannelCount =
+    sizeof(kAs7341Channels) / sizeof(kAs7341Channels[0]);
+uint16_t as7341_channel_cache[kAs7341ChannelCount] = {0};
 
 unsigned long last_publish_ms = 0;
 const unsigned long publish_interval_ms =
     static_cast<unsigned long>(PUBLISH_INTERVAL * 1000.0f);
+unsigned long last_sensor_status_publish_ms = 0;
+const unsigned long sensor_status_publish_interval_ms = 15UL * 60UL * 1000UL;
 
 String strip_slashes(const char *value) {
   String trimmed(value);
@@ -88,6 +103,102 @@ String make_topic(const char *sensor_tag, const char *measurement) {
   String prefix = strip_slashes(SENSOR_PREFIX);
   String location = strip_slashes(LOCATION);
   return prefix + "/" + location + "/" + String(sensor_tag) + "_" + measurement;
+}
+
+String make_sensor_info_topic() {
+  String prefix = strip_slashes(SENSOR_PREFIX);
+  String location = strip_slashes(LOCATION);
+  return prefix + "/" + location + "/sensor_info";
+}
+
+const char *sensor_type_for_address(uint8_t address) {
+  switch (address) {
+    case 0x12:
+      return "PMSA003I";
+    case 0x39:
+      return "AS7341";
+    case 0x44:
+    case 0x45:
+      return "SHT45";
+    case 0x5C:
+    case 0x5D:
+      return "LPS25";
+    default:
+      return "unknown";
+  }
+}
+
+const char *health_for_address(uint8_t address) {
+  switch (address) {
+    case 0x12:
+      return pm_ready ? "normal" : "fault";
+    case 0x39:
+      return as7341_ready ? "normal" : "fault";
+    case 0x44:
+    case 0x45:
+      return sensor_ready ? "normal" : "fault";
+    case 0x5C:
+    case 0x5D:
+      return lps_ready ? "normal" : "fault";
+    default:
+      return "unknown";
+  }
+}
+
+bool publish_sensor_status() {
+  String payload = "[";
+  bool first = true;
+
+  for (uint8_t address = 1; address < 0x78; ++address) {
+    Wire.beginTransmission(address);
+    uint8_t error = Wire.endTransmission();
+    if (error != 0) {
+      continue;
+    }
+
+    if (!first) {
+      payload += ",";
+    }
+    first = false;
+
+    char addr_hex[5];
+    snprintf(addr_hex, sizeof(addr_hex), "%02X", address);
+
+    payload += "{\"address\":\"0x";
+    payload += addr_hex;
+    payload += "\",\"type\":\"";
+    payload += sensor_type_for_address(address);
+    payload += "\",\"health\":\"";
+    payload += health_for_address(address);
+    payload += "\"}";
+  }
+
+  payload += "]";
+  String info_topic = make_sensor_info_topic();
+  if (!mqtt_client.publish(info_topic.c_str(), payload.c_str())) {
+    mqtt_client.disconnect();
+    return false;
+  }
+
+  const char *sht_health = sensor_ready ? "1" : "0";
+  const char *pm_health = pm_ready ? "1" : "0";
+  const char *lps_health = lps_ready ? "1" : "0";
+  const char *as_health = as7341_ready ? "1" : "0";
+
+  String sht_health_topic = make_topic(kSht4xTag, "health");
+  String pm_health_topic = make_topic(kPm25Tag, "health");
+  String lps_health_topic = make_topic(kLps25Tag, "health");
+  String as_health_topic = make_topic(kAs7341Tag, "health");
+
+  if (!mqtt_client.publish(sht_health_topic.c_str(), sht_health) ||
+      !mqtt_client.publish(pm_health_topic.c_str(), pm_health) ||
+      !mqtt_client.publish(lps_health_topic.c_str(), lps_health) ||
+      !mqtt_client.publish(as_health_topic.c_str(), as_health)) {
+    mqtt_client.disconnect();
+    return false;
+  }
+
+  return true;
 }
 
 bool has_value(const char *value) {
@@ -195,6 +306,63 @@ void ensure_as7341() {
   as7341_ready = init_as7341();
 }
 
+bool sample_as7341_spectral() {
+  if (!as7341_ready) {
+    return false;
+  }
+
+  if (!as7341.readAllChannels()) {
+    as7341_ready = false;
+    as7341_has_spectral_cache = false;
+    return false;
+  }
+
+  for (size_t i = 0; i < (sizeof(kAs7341Channels) / sizeof(kAs7341Channels[0])); ++i) {
+    as7341_channel_cache[i] = as7341.getChannel(kAs7341Channels[i].channel);
+  }
+
+  as7341_has_spectral_cache = true;
+  last_as7341_spectral_sample_ms = millis();
+  return true;
+}
+
+void sample_flicker_cache(unsigned long now) {
+  if (!as7341_ready) {
+    return;
+  }
+
+  uint16_t flicker_hz = as7341.detectFlickerHz();
+
+  flicker_hz_cache = flicker_hz;
+  flicker_valid_cache = (flicker_hz != 0);
+  flicker_has_measurement = true;
+  flicker_measured_ms = now;
+  last_flicker_sample_ms = now;
+}
+
+void service_as7341_sampling(unsigned long now) {
+  if (!as7341_ready) {
+    return;
+  }
+
+  unsigned long elapsed_since_publish = now - last_publish_ms;
+  bool publish_due_soon = (elapsed_since_publish >= publish_interval_ms)
+                              ? true
+                              : (publish_interval_ms - elapsed_since_publish <= 1000);
+
+  if (!publish_due_soon &&
+      (!as7341_has_spectral_cache ||
+       now - last_as7341_spectral_sample_ms >= as7341_spectral_sample_interval_ms)) {
+    sample_as7341_spectral();
+  }
+
+  if (!publish_due_soon &&
+      (last_flicker_sample_ms == 0 ||
+       now - last_flicker_sample_ms >= flicker_measurement_interval_ms)) {
+    sample_flicker_cache(now);
+  }
+}
+
 void connect_wifi() {
   WiFi.mode(WIFI_STA);
   if (WiFi.status() == WL_CONNECTED) {
@@ -274,6 +442,7 @@ bool publish_reading() {
   if (pm_ready) {
     PM25_AQI_Data data;
     if (pm25.read(&data)) {
+      pm_read_failures = 0;
       char pm25_payload[16];
       snprintf(pm25_payload, sizeof(pm25_payload), "%u", data.pm25_standard);
       String pm25_topic = make_topic(kPm25Tag, "pm25_µgm3");
@@ -283,7 +452,10 @@ bool publish_reading() {
       }
       published_any = true;
     } else {
-      pm_ready = false;
+      if (++pm_read_failures >= 3) {
+        pm_ready = false;
+        pm_read_failures = 0;
+      }
     }
   }
 
@@ -310,10 +482,15 @@ bool publish_reading() {
   }
 
   if (as7341_ready) {
-    if (as7341.readAllChannels()) {
-      for (const auto &channel : kAs7341Channels) {
+    if (!as7341_has_spectral_cache) {
+      sample_as7341_spectral();
+    }
+
+    if (as7341_has_spectral_cache) {
+      for (size_t i = 0; i < (sizeof(kAs7341Channels) / sizeof(kAs7341Channels[0])); ++i) {
+        const auto &channel = kAs7341Channels[i];
         char payload[16];
-        uint16_t value = as7341.getChannel(channel.channel);
+        uint16_t value = as7341_channel_cache[i];
         snprintf(payload, sizeof(payload), "%u", value);
         String topic = make_topic(kAs7341Tag, channel.suffix);
         if (!mqtt_client.publish(topic.c_str(), payload)) {
@@ -322,9 +499,31 @@ bool publish_reading() {
         }
       }
       published_any = true;
-    } else {
-      as7341_ready = false;
     }
+  }
+
+  if (flicker_has_measurement) {
+    char flicker_hz_payload[16];
+    char flicker_age_payload[16];
+    char flicker_valid_payload[4];
+
+    unsigned long flicker_age_s = (millis() - flicker_measured_ms) / 1000UL;
+    snprintf(flicker_hz_payload, sizeof(flicker_hz_payload), "%u", flicker_hz_cache);
+    snprintf(flicker_age_payload, sizeof(flicker_age_payload), "%lu", flicker_age_s);
+    snprintf(flicker_valid_payload, sizeof(flicker_valid_payload), "%u",
+             flicker_valid_cache ? 1 : 0);
+
+    String flicker_hz_topic = make_topic(kAs7341Tag, "flicker_hz");
+    String flicker_age_topic = make_topic(kAs7341Tag, "flicker_age_s");
+    String flicker_valid_topic = make_topic(kAs7341Tag, "flicker_valid");
+
+    if (!mqtt_client.publish(flicker_hz_topic.c_str(), flicker_hz_payload) ||
+        !mqtt_client.publish(flicker_age_topic.c_str(), flicker_age_payload) ||
+        !mqtt_client.publish(flicker_valid_topic.c_str(), flicker_valid_payload)) {
+      mqtt_client.disconnect();
+      return false;
+    }
+    published_any = true;
   }
 
   return published_any;
@@ -425,6 +624,10 @@ void setup() {
 
   connect_wifi();
   connect_mqtt();
+  service_as7341_sampling(millis());
+  if (publish_sensor_status()) {
+    last_sensor_status_publish_ms = millis();
+  }
   update_status_led();
 }
 
@@ -441,10 +644,19 @@ void loop() {
   ensure_pm25();
   ensure_lps25();
   ensure_as7341();
+  service_as7341_sampling(millis());
   mqtt_client.loop();
   update_status_led();
 
   unsigned long now = millis();
+  if (mqtt_client.connected() &&
+      (last_sensor_status_publish_ms == 0 ||
+       now - last_sensor_status_publish_ms >= sensor_status_publish_interval_ms)) {
+    if (publish_sensor_status()) {
+      last_sensor_status_publish_ms = now;
+    }
+  }
+
   if (now - last_publish_ms >= publish_interval_ms) {
     if (sensor_ready || pm_ready || lps_ready || as7341_ready) {
       publish_reading();
