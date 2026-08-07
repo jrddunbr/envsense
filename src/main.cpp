@@ -8,8 +8,15 @@
 #include <Adafruit_PM25AQI.h>
 #include <Adafruit_LPS2X.h>
 #include <Adafruit_AS7341.h>
+#include <esp_system.h>
+#include <stdarg.h>
+#include <time.h>
 
+#ifdef ENV_CONFIG_HEADER
+#include ENV_CONFIG_HEADER
+#else
 #include "config.h"
+#endif
 
 namespace {
 Adafruit_SHT4x sht4;
@@ -21,6 +28,7 @@ WiFiClientSecure wifi_client_secure;
 PubSubClient mqtt_client(wifi_client);
 Adafruit_NeoPixel status_pixel(NEOPIXEL_NUM, PIN_NEOPIXEL, NEO_GRB + NEO_KHZ800);
 bool sensor_ready = false;
+uint8_t sensor_read_failures = 0;
 bool pm_ready = false;
 uint8_t pm_read_failures = 0;
 bool lps_ready = false;
@@ -60,6 +68,8 @@ constexpr const char kSht4xTag[] = "sht4x";
 constexpr const char kPm25Tag[] = "pmsa003i";
 constexpr const char kLps25Tag[] = "lps25";
 constexpr const char kAs7341Tag[] = "as7341";
+constexpr const char kStatusTag[] = "status";
+constexpr size_t kMqttBufferSize = 1024;
 
 struct As7341Channel {
   as7341_color_channel_t channel;
@@ -87,6 +97,51 @@ const unsigned long publish_interval_ms =
     static_cast<unsigned long>(PUBLISH_INTERVAL * 1000.0f);
 unsigned long last_sensor_status_publish_ms = 0;
 const unsigned long sensor_status_publish_interval_ms = 15UL * 60UL * 1000UL;
+bool sensor_status_dirty = true;
+unsigned long next_wifi_attempt_ms = 0;
+unsigned long next_mqtt_attempt_ms = 0;
+unsigned long network_failure_since_ms = 0;
+uint8_t wifi_attempts = 0;
+uint8_t mqtt_attempts = 0;
+uint32_t wifi_reconnects = 0;
+uint32_t mqtt_reconnects = 0;
+bool tls_configuration_error_logged = false;
+bool mqtt_was_connected = false;
+
+constexpr unsigned long kInitialReconnectDelayMs = 1000;
+constexpr unsigned long kMaximumReconnectDelayMs = 60000;
+constexpr unsigned long kNetworkRecoveryRestartMs = 30UL * 60UL * 1000UL;
+constexpr uint16_t kMqttSocketTimeoutSeconds = 3;
+constexpr uint16_t kI2cTimeoutMs = 100;
+constexpr time_t kMinimumValidEpoch = 1704067200;  // 2024-01-01T00:00:00Z
+
+String topic_sht4x;
+String topic_pm25;
+String topic_lps25;
+String topic_as7341;
+String topic_status;
+String topic_sensor_info;
+String topic_availability;
+
+void log_message(const char *format, ...) {
+  char message[192];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(message, sizeof(message), format, args);
+  va_end(args);
+
+  time_t now = time(nullptr);
+  if (now >= kMinimumValidEpoch) {
+    struct tm time_info;
+    char timestamp[24];
+    gmtime_r(&now, &time_info);
+    strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", &time_info);
+    Serial.printf("[%s] %s\n", timestamp, message);
+    return;
+  }
+
+  Serial.println(message);
+}
 
 String strip_slashes(const char *value) {
   String trimmed(value);
@@ -99,102 +154,81 @@ String strip_slashes(const char *value) {
   return trimmed;
 }
 
-String make_topic(const char *sensor_tag, const char *measurement) {
+String make_topic(const char *channel) {
   String prefix = strip_slashes(SENSOR_PREFIX);
   String location = strip_slashes(LOCATION);
-  return prefix + "/" + location + "/" + String(sensor_tag) + "_" + measurement;
+  return prefix + "/" + location + "/" + String(channel);
 }
 
 String make_sensor_info_topic() {
-  String prefix = strip_slashes(SENSOR_PREFIX);
-  String location = strip_slashes(LOCATION);
-  return prefix + "/" + location + "/sensor_info";
+  return make_topic("sensor_info");
 }
 
-const char *sensor_type_for_address(uint8_t address) {
-  switch (address) {
-    case 0x12:
-      return "PMSA003I";
-    case 0x39:
-      return "AS7341";
-    case 0x44:
-    case 0x45:
-      return "SHT45";
-    case 0x5C:
-    case 0x5D:
-      return "LPS25";
-    default:
-      return "unknown";
+void initialize_topics() {
+  topic_sht4x = make_topic(kSht4xTag);
+  topic_pm25 = make_topic(kPm25Tag);
+  topic_lps25 = make_topic(kLps25Tag);
+  topic_as7341 = make_topic(kAs7341Tag);
+  topic_status = make_topic(kStatusTag);
+  topic_sensor_info = make_sensor_info_topic();
+  topic_availability = make_topic("availability");
+}
+
+bool publish_json_topic(const String &topic, const char *payload,
+                        const char *summary = nullptr) {
+  if (!mqtt_client.publish(topic.c_str(), payload)) {
+    mqtt_client.disconnect();
+    return false;
   }
+  if (summary != nullptr) {
+    log_message("Published %s (%s)", topic.c_str(), summary);
+  } else {
+    log_message("Published %s", topic.c_str());
+  }
+  return true;
 }
 
-const char *health_for_address(uint8_t address) {
-  switch (address) {
-    case 0x12:
-      return pm_ready ? "normal" : "fault";
-    case 0x39:
-      return as7341_ready ? "normal" : "fault";
-    case 0x44:
-    case 0x45:
-      return sensor_ready ? "normal" : "fault";
-    case 0x5C:
-    case 0x5D:
-      return lps_ready ? "normal" : "fault";
-    default:
-      return "unknown";
+bool publish_availability(const char *state) {
+  return mqtt_client.publish(topic_availability.c_str(), state, true);
+}
+
+void on_wifi_event(WiFiEvent_t event, WiFiEventInfo_t info) {
+  if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+    log_message("WiFi connected, IP=%s", WiFi.localIP().toString().c_str());
+  } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    log_message("WiFi disconnected, reason=%d", info.wifi_sta_disconnected.reason);
   }
 }
 
 bool publish_sensor_status() {
-  String payload = "[";
-  bool first = true;
-
-  for (uint8_t address = 1; address < 0x78; ++address) {
-    Wire.beginTransmission(address);
-    uint8_t error = Wire.endTransmission();
-    if (error != 0) {
-      continue;
-    }
-
-    if (!first) {
-      payload += ",";
-    }
-    first = false;
-
-    char addr_hex[5];
-    snprintf(addr_hex, sizeof(addr_hex), "%02X", address);
-
-    payload += "{\"address\":\"0x";
-    payload += addr_hex;
-    payload += "\",\"type\":\"";
-    payload += sensor_type_for_address(address);
-    payload += "\",\"health\":\"";
-    payload += health_for_address(address);
-    payload += "\"}";
-  }
-
-  payload += "]";
-  String info_topic = make_sensor_info_topic();
-  if (!mqtt_client.publish(info_topic.c_str(), payload.c_str())) {
+  // Do not probe every I2C address while the device is running. A peripheral
+  // holding the bus can otherwise turn a diagnostic scan into a long stall.
+  char info_payload[320];
+  snprintf(info_payload, sizeof(info_payload),
+           "[{\"address\":\"0x44\",\"type\":\"SHT45\",\"health\":\"%s\"},"
+           "{\"address\":\"0x12\",\"type\":\"PMSA003I\",\"health\":\"%s\"},"
+           "{\"address\":\"0x5C\",\"type\":\"LPS25\",\"health\":\"%s\"},"
+           "{\"address\":\"0x39\",\"type\":\"AS7341\",\"health\":\"%s\"}]",
+           sensor_ready ? "normal" : "fault", pm_ready ? "normal" : "fault",
+           lps_ready ? "normal" : "fault", as7341_ready ? "normal" : "fault");
+  if (!mqtt_client.publish(topic_sensor_info.c_str(), info_payload)) {
     mqtt_client.disconnect();
     return false;
   }
 
-  const char *sht_health = sensor_ready ? "1" : "0";
-  const char *pm_health = pm_ready ? "1" : "0";
-  const char *lps_health = lps_ready ? "1" : "0";
-  const char *as_health = as7341_ready ? "1" : "0";
+  char status_payload[192];
+  snprintf(status_payload, sizeof(status_payload),
+           "{\"sht4x\":%u,\"pmsa003i\":%u,\"lps25\":%u,\"as7341\":%u,"
+           "\"uptime_s\":%lu,\"wifi_reconnects\":%lu,\"mqtt_reconnects\":%lu}",
+           sensor_ready ? 1U : 0U, pm_ready ? 1U : 0U, lps_ready ? 1U : 0U,
+           as7341_ready ? 1U : 0U, millis() / 1000UL, wifi_reconnects,
+           mqtt_reconnects);
 
-  String sht_health_topic = make_topic(kSht4xTag, "health");
-  String pm_health_topic = make_topic(kPm25Tag, "health");
-  String lps_health_topic = make_topic(kLps25Tag, "health");
-  String as_health_topic = make_topic(kAs7341Tag, "health");
-
-  if (!mqtt_client.publish(sht_health_topic.c_str(), sht_health) ||
-      !mqtt_client.publish(pm_health_topic.c_str(), pm_health) ||
-      !mqtt_client.publish(lps_health_topic.c_str(), lps_health) ||
-      !mqtt_client.publish(as_health_topic.c_str(), as_health)) {
-    mqtt_client.disconnect();
+  char status_summary[96];
+  snprintf(status_summary, sizeof(status_summary), "SHT=%u PM=%u LPS=%u AS=%u",
+           sensor_ready ? 1U : 0U, pm_ready ? 1U : 0U, lps_ready ? 1U : 0U,
+           as7341_ready ? 1U : 0U);
+  if (!publish_json_topic(topic_status, status_payload, status_summary)) {
     return false;
   }
 
@@ -261,7 +295,11 @@ void ensure_sensor() {
   }
   last_sensor_attempt_ms = now;
 
-  sensor_ready = init_sensor();
+  bool ready = init_sensor();
+  if (sensor_ready != ready) {
+    sensor_status_dirty = true;
+  }
+  sensor_ready = ready;
 }
 
 void ensure_pm25() {
@@ -275,7 +313,11 @@ void ensure_pm25() {
   }
   last_pm_attempt_ms = now;
 
-  pm_ready = init_pm25();
+  bool ready = init_pm25();
+  if (pm_ready != ready) {
+    sensor_status_dirty = true;
+  }
+  pm_ready = ready;
 }
 
 void ensure_lps25() {
@@ -289,7 +331,11 @@ void ensure_lps25() {
   }
   last_lps_attempt_ms = now;
 
-  lps_ready = init_lps25();
+  bool ready = init_lps25();
+  if (lps_ready != ready) {
+    sensor_status_dirty = true;
+  }
+  lps_ready = ready;
 }
 
 void ensure_as7341() {
@@ -303,7 +349,11 @@ void ensure_as7341() {
   }
   last_as7341_attempt_ms = now;
 
-  as7341_ready = init_as7341();
+  bool ready = init_as7341();
+  if (as7341_ready != ready) {
+    sensor_status_dirty = true;
+  }
+  as7341_ready = ready;
 }
 
 bool sample_as7341_spectral() {
@@ -314,6 +364,7 @@ bool sample_as7341_spectral() {
   if (!as7341.readAllChannels()) {
     as7341_ready = false;
     as7341_has_spectral_cache = false;
+    sensor_status_dirty = true;
     return false;
   }
 
@@ -363,55 +414,118 @@ void service_as7341_sampling(unsigned long now) {
   }
 }
 
-void connect_wifi() {
-  WiFi.mode(WIFI_STA);
+unsigned long reconnect_delay_ms(uint8_t attempts) {
+  uint8_t shift = attempts > 6 ? 6 : attempts;
+  unsigned long delay_ms = kInitialReconnectDelayMs << shift;
+  return delay_ms > kMaximumReconnectDelayMs ? kMaximumReconnectDelayMs : delay_ms;
+}
+
+void service_wifi(unsigned long now) {
   if (WiFi.status() == WL_CONNECTED) {
+    wifi_attempts = 0;
     return;
   }
 
-  while (WiFi.status() != WL_CONNECTED) {
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-
-    unsigned long start_ms = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - start_ms < 10000) {
-      delay(250);
-    }
-
-    if (WiFi.status() != WL_CONNECTED) {
-      delay(5000);
-    }
+  if (now - next_wifi_attempt_ms > 0x7fffffffUL) {
+    return;
   }
+
+  log_message("WiFi reconnect attempt %u", wifi_attempts + 1U);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  ++wifi_reconnects;
+  ++wifi_attempts;
+  next_wifi_attempt_ms = now + reconnect_delay_ms(wifi_attempts);
 }
 
-bool connect_mqtt() {
+void service_mqtt(unsigned long now) {
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+
   if (mqtt_client.connected()) {
-    return true;
+    mqtt_was_connected = true;
+    mqtt_attempts = 0;
+    return;
   }
 
-  while (!mqtt_client.connected()) {
-    uint64_t mac = ESP.getEfuseMac();
-    String client_id = "envsense-" + String(static_cast<uint32_t>(mac), HEX);
-
-    bool connected = false;
-    bool use_username = has_value(MQTT_USERNAME);
-    bool use_password = has_value(MQTT_PASSWORD) && !password_is_placeholder();
-
-    if (use_username && use_password) {
-      connected = mqtt_client.connect(client_id.c_str(), MQTT_USERNAME, MQTT_PASSWORD);
-    } else if (use_username) {
-      connected = mqtt_client.connect(client_id.c_str(), MQTT_USERNAME, nullptr);
-    } else {
-      connected = mqtt_client.connect(client_id.c_str());
-    }
-
-    if (connected) {
-      return true;
-    }
-
-    delay(5000);
+  if (mqtt_was_connected) {
+    mqtt_was_connected = false;
+    // The TCP stack can occasionally report a dead socket before the broker
+    // has observed its close. Tear it down before scheduling a replacement so
+    // this device never competes with its own stale MQTT session.
+    mqtt_client.disconnect();
+    mqtt_attempts = 1;
+    next_mqtt_attempt_ms = now + reconnect_delay_ms(mqtt_attempts);
+    log_message("MQTT disconnected, state=%d; retrying in %lu ms", mqtt_client.state(),
+                reconnect_delay_ms(mqtt_attempts));
+    return;
   }
 
-  return false;
+  if (now - next_mqtt_attempt_ms > 0x7fffffffUL) {
+    return;
+  }
+
+  if (MQTT_USE_SSL && !has_value(MQTT_ROOT_CA)) {
+    if (!tls_configuration_error_logged) {
+      log_message("MQTT TLS requires a non-empty MQTT_ROOT_CA");
+      tls_configuration_error_logged = true;
+    }
+    next_mqtt_attempt_ms = now + kMaximumReconnectDelayMs;
+    return;
+  }
+
+  uint64_t mac = ESP.getEfuseMac();
+  char client_id[40];
+  snprintf(client_id, sizeof(client_id), "envsense-%012llX",
+           static_cast<unsigned long long>(mac));
+  bool use_username = has_value(MQTT_USERNAME);
+  bool use_password = has_value(MQTT_PASSWORD) && !password_is_placeholder();
+  bool connected = false;
+
+  if (use_username && use_password) {
+    connected = mqtt_client.connect(client_id, MQTT_USERNAME, MQTT_PASSWORD,
+                                    topic_availability.c_str(), 0, true, "offline");
+  } else if (use_username) {
+    connected = mqtt_client.connect(client_id, MQTT_USERNAME, nullptr,
+                                    topic_availability.c_str(), 0, true, "offline");
+  } else {
+    connected = mqtt_client.connect(client_id, topic_availability.c_str(), 0, true,
+                                    "offline");
+  }
+
+  if (connected) {
+    ++mqtt_reconnects;
+    mqtt_was_connected = true;
+    mqtt_attempts = 0;
+    if (!publish_availability("online")) {
+      mqtt_client.disconnect();
+      next_mqtt_attempt_ms = now + reconnect_delay_ms(++mqtt_attempts);
+      log_message("MQTT availability publish failed");
+      return;
+    }
+    log_message("MQTT connected");
+    return;
+  }
+
+  log_message("MQTT reconnect failed, state=%d", mqtt_client.state());
+  ++mqtt_attempts;
+  next_mqtt_attempt_ms = now + reconnect_delay_ms(mqtt_attempts);
+}
+
+void service_network_recovery(unsigned long now) {
+  if (WiFi.status() == WL_CONNECTED && mqtt_client.connected()) {
+    network_failure_since_ms = 0;
+    return;
+  }
+
+  if (network_failure_since_ms == 0) {
+    network_failure_since_ms = now;
+  }
+  if (now - network_failure_since_ms >= kNetworkRecoveryRestartMs) {
+    log_message("Network recovery timeout; restarting");
+    delay(50);
+    ESP.restart();
+  }
 }
 
 bool publish_reading() {
@@ -420,23 +534,33 @@ bool publish_reading() {
   if (sensor_ready) {
     sensors_event_t humidity;
     sensors_event_t temperature;
-    sht4.getEvent(&humidity, &temperature);
+    if (!sht4.getEvent(&humidity, &temperature)) {
+      if (++sensor_read_failures >= 3) {
+        sensor_ready = false;
+        sensor_read_failures = 0;
+        sensor_status_dirty = true;
+      }
+    } else {
+      sensor_read_failures = 0;
 
-    char temp_payload[16];
-    char humidity_payload[16];
-    snprintf(temp_payload, sizeof(temp_payload), "%.2f", temperature.temperature);
-    snprintf(humidity_payload, sizeof(humidity_payload), "%.2f", humidity.relative_humidity);
+      char temp_payload[16];
+      char humidity_payload[16];
+      snprintf(temp_payload, sizeof(temp_payload), "%.2f", temperature.temperature);
+      snprintf(humidity_payload, sizeof(humidity_payload), "%.2f", humidity.relative_humidity);
 
-    String temp_topic = make_topic(kSht4xTag, "temp_°c");
-    String humidity_topic = make_topic(kSht4xTag, "rh_%");
+      char payload[96];
+      snprintf(payload, sizeof(payload), "{\"temp_c\":%s,\"rh_pct\":%s,\"health\":1}",
+               temp_payload, humidity_payload);
+      char summary[48];
+      snprintf(summary, sizeof(summary), "%.1fF, %.0f%%RH",
+               temperature.temperature * 9.0f / 5.0f + 32.0f,
+               humidity.relative_humidity);
 
-    bool temp_ok = mqtt_client.publish(temp_topic.c_str(), temp_payload);
-    bool humidity_ok = mqtt_client.publish(humidity_topic.c_str(), humidity_payload);
-    if (!temp_ok || !humidity_ok) {
-      mqtt_client.disconnect();
-      return false;
+      if (!publish_json_topic(topic_sht4x, payload, summary)) {
+        return false;
+      }
+      published_any = true;
     }
-    published_any = true;
   }
 
   if (pm_ready) {
@@ -445,9 +569,13 @@ bool publish_reading() {
       pm_read_failures = 0;
       char pm25_payload[16];
       snprintf(pm25_payload, sizeof(pm25_payload), "%u", data.pm25_standard);
-      String pm25_topic = make_topic(kPm25Tag, "pm25_µgm3");
-      if (!mqtt_client.publish(pm25_topic.c_str(), pm25_payload)) {
-        mqtt_client.disconnect();
+      char payload[64];
+      snprintf(payload, sizeof(payload), "{\"pm25_ugm3\":%s,\"health\":1}",
+               pm25_payload);
+      char summary[32];
+      snprintf(summary, sizeof(summary), "%u ug/m3", data.pm25_standard);
+
+      if (!publish_json_topic(topic_pm25, payload, summary)) {
         return false;
       }
       published_any = true;
@@ -455,6 +583,7 @@ bool publish_reading() {
       if (++pm_read_failures >= 3) {
         pm_ready = false;
         pm_read_failures = 0;
+        sensor_status_dirty = true;
       }
     }
   }
@@ -468,16 +597,21 @@ bool publish_reading() {
       snprintf(pressure_payload, sizeof(pressure_payload), "%.2f", pressure_event.pressure);
       snprintf(temp_payload_lps, sizeof(temp_payload_lps), "%.2f", temp_event.temperature);
 
-      String pressure_topic = make_topic(kLps25Tag, "pressure_hpa");
-      String temp_topic_lps = make_topic(kLps25Tag, "temp_°c");
-      if (!mqtt_client.publish(pressure_topic.c_str(), pressure_payload) ||
-          !mqtt_client.publish(temp_topic_lps.c_str(), temp_payload_lps)) {
-        mqtt_client.disconnect();
+      char payload[96];
+      snprintf(payload, sizeof(payload),
+               "{\"pressure_hpa\":%s,\"temp_c\":%s,\"health\":1}", pressure_payload,
+               temp_payload_lps);
+      char summary[48];
+      snprintf(summary, sizeof(summary), "%.1f hPa, %.1fF", pressure_event.pressure,
+               temp_event.temperature * 9.0f / 5.0f + 32.0f);
+
+      if (!publish_json_topic(topic_lps25, payload, summary)) {
         return false;
       }
       published_any = true;
     } else {
       lps_ready = false;
+      sensor_status_dirty = true;
     }
   }
 
@@ -487,43 +621,32 @@ bool publish_reading() {
     }
 
     if (as7341_has_spectral_cache) {
-      for (size_t i = 0; i < (sizeof(kAs7341Channels) / sizeof(kAs7341Channels[0])); ++i) {
-        const auto &channel = kAs7341Channels[i];
-        char payload[16];
-        uint16_t value = as7341_channel_cache[i];
-        snprintf(payload, sizeof(payload), "%u", value);
-        String topic = make_topic(kAs7341Tag, channel.suffix);
-        if (!mqtt_client.publish(topic.c_str(), payload)) {
-          mqtt_client.disconnect();
-          return false;
-        }
+      char payload[768];
+      unsigned long flicker_age_s =
+          flicker_has_measurement ? (millis() - flicker_measured_ms) / 1000UL : 0UL;
+      snprintf(
+          payload, sizeof(payload),
+          "{\"health\":1,\"f1_415nm_counts\":%u,\"f2_445nm_counts\":%u,"
+          "\"f3_480nm_counts\":%u,\"f4_515nm_counts\":%u,\"f5_555nm_counts\":%u,"
+          "\"f6_590nm_counts\":%u,\"f7_630nm_counts\":%u,\"f8_680nm_counts\":%u,"
+          "\"clear_counts\":%u,\"nir_counts\":%u,\"flicker_hz\":%u,"
+          "\"flicker_age_s\":%lu,\"flicker_valid\":%u,\"flicker_available\":%u}",
+          as7341_channel_cache[0], as7341_channel_cache[1], as7341_channel_cache[2],
+          as7341_channel_cache[3], as7341_channel_cache[4], as7341_channel_cache[5],
+          as7341_channel_cache[6], as7341_channel_cache[7], as7341_channel_cache[8],
+          as7341_channel_cache[9], flicker_has_measurement ? flicker_hz_cache : 0U,
+          flicker_age_s, flicker_has_measurement && flicker_valid_cache ? 1U : 0U,
+          flicker_has_measurement ? 1U : 0U);
+      char summary[64];
+      snprintf(summary, sizeof(summary), "clear=%u, NIR=%u, flicker=%uHz",
+               as7341_channel_cache[8], as7341_channel_cache[9],
+               flicker_has_measurement ? flicker_hz_cache : 0U);
+
+      if (!publish_json_topic(topic_as7341, payload, summary)) {
+        return false;
       }
       published_any = true;
     }
-  }
-
-  if (flicker_has_measurement) {
-    char flicker_hz_payload[16];
-    char flicker_age_payload[16];
-    char flicker_valid_payload[4];
-
-    unsigned long flicker_age_s = (millis() - flicker_measured_ms) / 1000UL;
-    snprintf(flicker_hz_payload, sizeof(flicker_hz_payload), "%u", flicker_hz_cache);
-    snprintf(flicker_age_payload, sizeof(flicker_age_payload), "%lu", flicker_age_s);
-    snprintf(flicker_valid_payload, sizeof(flicker_valid_payload), "%u",
-             flicker_valid_cache ? 1 : 0);
-
-    String flicker_hz_topic = make_topic(kAs7341Tag, "flicker_hz");
-    String flicker_age_topic = make_topic(kAs7341Tag, "flicker_age_s");
-    String flicker_valid_topic = make_topic(kAs7341Tag, "flicker_valid");
-
-    if (!mqtt_client.publish(flicker_hz_topic.c_str(), flicker_hz_payload) ||
-        !mqtt_client.publish(flicker_age_topic.c_str(), flicker_age_payload) ||
-        !mqtt_client.publish(flicker_valid_topic.c_str(), flicker_valid_payload)) {
-      mqtt_client.disconnect();
-      return false;
-    }
-    published_any = true;
   }
 
   return published_any;
@@ -601,6 +724,9 @@ void update_status_led() {
 }  // namespace
 
 void setup() {
+  Serial.begin(115200);
+  delay(50);
+  log_message("Boot reset reason=%d", static_cast<int>(esp_reset_reason()));
 #ifdef NEOPIXEL_POWER
   pinMode(NEOPIXEL_POWER, OUTPUT);
   digitalWrite(NEOPIXEL_POWER, NEOPIXEL_POWER_ON);
@@ -609,36 +735,45 @@ void setup() {
   set_status_color(255, 0, 0);
 
   Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+  Wire.setTimeOut(kI2cTimeoutMs);
   sensor_ready = init_sensor();
   pm_ready = init_pm25();
   lps_ready = init_lps25();
   as7341_ready = init_as7341();
 
   if (MQTT_USE_SSL) {
-    wifi_client_secure.setInsecure();
+    if (!has_value(MQTT_ROOT_CA)) {
+      log_message("MQTT TLS is enabled but MQTT_ROOT_CA is empty");
+    } else {
+      wifi_client_secure.setCACert(MQTT_ROOT_CA);
+    }
     mqtt_client.setClient(wifi_client_secure);
   }
 
   mqtt_client.setServer(MQTT_BROKER, MQTT_PORT);
   mqtt_client.setKeepAlive(60);
+  mqtt_client.setSocketTimeout(kMqttSocketTimeoutSeconds);
+  mqtt_client.setBufferSize(kMqttBufferSize);
 
-  connect_wifi();
-  connect_mqtt();
+  initialize_topics();
+  configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+  WiFi.onEvent(on_wifi_event);
+  WiFi.mode(WIFI_STA);
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false);
+  enableLoopWDT();
+
+  service_wifi(millis());
   service_as7341_sampling(millis());
-  if (publish_sensor_status()) {
-    last_sensor_status_publish_ms = millis();
-  }
   update_status_led();
 }
 
 void loop() {
-  if (WiFi.status() != WL_CONNECTED) {
-    connect_wifi();
-  }
-
-  if (!mqtt_client.connected()) {
-    connect_mqtt();
-  }
+  unsigned long now = millis();
+  service_wifi(now);
+  service_mqtt(now);
+  service_network_recovery(now);
 
   ensure_sensor();
   ensure_pm25();
@@ -648,20 +783,30 @@ void loop() {
   mqtt_client.loop();
   update_status_led();
 
-  unsigned long now = millis();
-  if (mqtt_client.connected() &&
-      (last_sensor_status_publish_ms == 0 ||
-       now - last_sensor_status_publish_ms >= sensor_status_publish_interval_ms)) {
+  now = millis();
+  bool status_due = mqtt_client.connected() &&
+                    (sensor_status_dirty || last_sensor_status_publish_ms == 0 ||
+                     now - last_sensor_status_publish_ms >=
+                         sensor_status_publish_interval_ms);
+
+  if (status_due) {
     if (publish_sensor_status()) {
       last_sensor_status_publish_ms = now;
+      sensor_status_dirty = false;
+    } else {
+      return;
     }
   }
 
-  if (now - last_publish_ms >= publish_interval_ms) {
+  if (mqtt_client.connected() &&
+      now - last_publish_ms >= publish_interval_ms) {
     if (sensor_ready || pm_ready || lps_ready || as7341_ready) {
-      publish_reading();
+      if (publish_reading()) {
+        last_publish_ms = now;
+      }
+    } else {
+      last_publish_ms = now;
     }
-    last_publish_ms = now;
   }
 
   delay(10);

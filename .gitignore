@@ -3,3 +3,5 @@
 .idea/
 *.iml
 include/config.h
+include/*.config.h
+token*.txt

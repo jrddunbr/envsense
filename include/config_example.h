@@ -14,5 +14,7 @@ constexpr uint16_t MQTT_PORT = 1883;
 constexpr char MQTT_USERNAME[] = "envsense";
 constexpr char MQTT_PASSWORD[] = "put password here";
 constexpr bool MQTT_USE_SSL = false;
+// Required when MQTT_USE_SSL is true. Paste the broker's PEM CA certificate.
+constexpr char MQTT_ROOT_CA[] = "";
 constexpr int I2C_SDA_PIN = SDA1;
 constexpr int I2C_SCL_PIN = SCL1;
