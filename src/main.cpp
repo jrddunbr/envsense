@@ -107,6 +107,8 @@ uint32_t wifi_reconnects = 0;
 uint32_t mqtt_reconnects = 0;
 bool tls_configuration_error_logged = false;
 bool mqtt_was_connected = false;
+bool wifi_scan_requested = false;
+bool wifi_scan_in_progress = false;
 
 constexpr unsigned long kInitialReconnectDelayMs = 1000;
 constexpr unsigned long kMaximumReconnectDelayMs = 60000;
@@ -197,7 +199,51 @@ void on_wifi_event(WiFiEvent_t event, WiFiEventInfo_t info) {
     log_message("WiFi connected, IP=%s", WiFi.localIP().toString().c_str());
   } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
     log_message("WiFi disconnected, reason=%d", info.wifi_sta_disconnected.reason);
+    // Reason 201 means the station did not find a matching access point. Run
+    // one asynchronous scan so the serial log can show what this ESP32 sees.
+    if (info.wifi_sta_disconnected.reason == WIFI_REASON_NO_AP_FOUND &&
+        !wifi_scan_in_progress) {
+      wifi_scan_requested = true;
+    }
   }
+}
+
+void service_wifi_diagnostic_scan() {
+  if (wifi_scan_requested && !wifi_scan_in_progress) {
+    wifi_scan_requested = false;
+    WiFi.scanDelete();
+    int scan_result = WiFi.scanNetworks(true, true);
+    if (scan_result == WIFI_SCAN_FAILED) {
+      log_message("WiFi diagnostic scan could not start");
+      return;
+    }
+    wifi_scan_in_progress = true;
+    log_message("WiFi diagnostic scan started");
+    return;
+  }
+
+  if (!wifi_scan_in_progress) {
+    return;
+  }
+
+  int network_count = WiFi.scanComplete();
+  if (network_count == WIFI_SCAN_RUNNING) {
+    return;
+  }
+
+  wifi_scan_in_progress = false;
+  if (network_count == WIFI_SCAN_FAILED) {
+    log_message("WiFi diagnostic scan failed");
+    return;
+  }
+
+  log_message("WiFi diagnostic scan found %d network(s)", network_count);
+  for (int index = 0; index < network_count; ++index) {
+    log_message("WiFi scan %d: ssid=\"%s\" rssi=%d dBm channel=%d security=%d",
+                index + 1, WiFi.SSID(index).c_str(), WiFi.RSSI(index),
+                WiFi.channel(index), static_cast<int>(WiFi.encryptionType(index)));
+  }
+  WiFi.scanDelete();
 }
 
 bool publish_sensor_status() {
@@ -423,6 +469,10 @@ unsigned long reconnect_delay_ms(uint8_t attempts) {
 void service_wifi(unsigned long now) {
   if (WiFi.status() == WL_CONNECTED) {
     wifi_attempts = 0;
+    return;
+  }
+
+  if (wifi_scan_requested || wifi_scan_in_progress) {
     return;
   }
 
@@ -771,6 +821,7 @@ void setup() {
 
 void loop() {
   unsigned long now = millis();
+  service_wifi_diagnostic_scan();
   service_wifi(now);
   service_mqtt(now);
   service_network_recovery(now);
