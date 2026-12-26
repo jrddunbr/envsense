@@ -42,6 +42,16 @@ Topics now carry JSON objects rather than bare values. Example payloads:
 5) Monitor logs:
    - `pio device monitor -b 115200`
 
+## New York living room
+
+Copy `include/nyhj-living-room.config.example.h` to
+`include/nyhj-living-room.config.h` and fill in the Wi-Fi and MQTT credentials.
+The `nyhj_living_room` environment connects to `mqtt.ja4.org` on port `8883`
+with certificate-validated TLS and publishes under `sensor/nyhj_living_room/`.
+It publishes SHT31 temperature and humidity on `sht31` and LPS25 pressure on
+`lps25`.
+Build with `pio run -e nyhj_living_room` or add `-t upload` to flash the board.
+
 ## Notes
 
 - The MQTT password placeholder is `put password here` as requested.

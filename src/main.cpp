@@ -3,7 +3,11 @@
 #include <WiFiClientSecure.h>
 #include <Wire.h>
 #include <PubSubClient.h>
+#ifdef ENV_USE_SHT31
+#include <Adafruit_SHT31.h>
+#else
 #include <Adafruit_SHT4x.h>
+#endif
 #include <Adafruit_NeoPixel.h>
 #include <Adafruit_PM25AQI.h>
 #include <Adafruit_LPS2X.h>
@@ -19,7 +23,15 @@
 #endif
 
 namespace {
-Adafruit_SHT4x sht4;
+#ifdef ENV_USE_SHT31
+Adafruit_SHT31 sht;
+constexpr char kTempHumidityTag[] = "sht31";
+constexpr char kTempHumidityModel[] = "SHT31";
+#else
+Adafruit_SHT4x sht;
+constexpr char kTempHumidityTag[] = "sht4x";
+constexpr char kTempHumidityModel[] = "SHT45";
+#endif
 Adafruit_PM25AQI pm25;
 Adafruit_LPS25 lps25;
 Adafruit_AS7341 as7341;
@@ -64,7 +76,6 @@ enum class LedMode {
 LedMode led_mode = LedMode::Boot;
 LedMode last_led_mode = LedMode::Boot;
 
-constexpr const char kSht4xTag[] = "sht4x";
 constexpr const char kPm25Tag[] = "pmsa003i";
 constexpr const char kLps25Tag[] = "lps25";
 constexpr const char kAs7341Tag[] = "as7341";
@@ -117,7 +128,7 @@ constexpr uint16_t kMqttSocketTimeoutSeconds = 3;
 constexpr uint16_t kI2cTimeoutMs = 100;
 constexpr time_t kMinimumValidEpoch = 1704067200;  // 2024-01-01T00:00:00Z
 
-String topic_sht4x;
+String topic_temp_humidity;
 String topic_pm25;
 String topic_lps25;
 String topic_as7341;
@@ -167,7 +178,7 @@ String make_sensor_info_topic() {
 }
 
 void initialize_topics() {
-  topic_sht4x = make_topic(kSht4xTag);
+  topic_temp_humidity = make_topic(kTempHumidityTag);
   topic_pm25 = make_topic(kPm25Tag);
   topic_lps25 = make_topic(kLps25Tag);
   topic_as7341 = make_topic(kAs7341Tag);
@@ -251,11 +262,11 @@ bool publish_sensor_status() {
   // holding the bus can otherwise turn a diagnostic scan into a long stall.
   char info_payload[320];
   snprintf(info_payload, sizeof(info_payload),
-           "[{\"address\":\"0x44\",\"type\":\"SHT45\",\"health\":\"%s\"},"
+           "[{\"address\":\"0x44\",\"type\":\"%s\",\"health\":\"%s\"},"
            "{\"address\":\"0x12\",\"type\":\"PMSA003I\",\"health\":\"%s\"},"
            "{\"address\":\"0x5C\",\"type\":\"LPS25\",\"health\":\"%s\"},"
            "{\"address\":\"0x39\",\"type\":\"AS7341\",\"health\":\"%s\"}]",
-           sensor_ready ? "normal" : "fault", pm_ready ? "normal" : "fault",
+           kTempHumidityModel, sensor_ready ? "normal" : "fault", pm_ready ? "normal" : "fault",
            lps_ready ? "normal" : "fault", as7341_ready ? "normal" : "fault");
   if (!mqtt_client.publish(topic_sensor_info.c_str(), info_payload)) {
     mqtt_client.disconnect();
@@ -264,9 +275,9 @@ bool publish_sensor_status() {
 
   char status_payload[192];
   snprintf(status_payload, sizeof(status_payload),
-           "{\"sht4x\":%u,\"pmsa003i\":%u,\"lps25\":%u,\"as7341\":%u,"
+           "{\"%s\":%u,\"pmsa003i\":%u,\"lps25\":%u,\"as7341\":%u,"
            "\"uptime_s\":%lu,\"wifi_reconnects\":%lu,\"mqtt_reconnects\":%lu}",
-           sensor_ready ? 1U : 0U, pm_ready ? 1U : 0U, lps_ready ? 1U : 0U,
+           kTempHumidityTag, sensor_ready ? 1U : 0U, pm_ready ? 1U : 0U, lps_ready ? 1U : 0U,
            as7341_ready ? 1U : 0U, millis() / 1000UL, wifi_reconnects,
            mqtt_reconnects);
 
@@ -291,13 +302,34 @@ bool password_is_placeholder() {
 
 bool init_sensor() {
   for (int attempt = 0; attempt < 5; ++attempt) {
-    if (sht4.begin(&Wire)) {
-      sht4.setPrecision(SHT4X_HIGH_PRECISION);
+#ifdef ENV_USE_SHT31
+    if (sht.begin()) {
       return true;
     }
+#else
+    if (sht.begin(&Wire)) {
+      sht.setPrecision(SHT4X_HIGH_PRECISION);
+      return true;
+    }
+#endif
     delay(200);
   }
   return false;
+}
+
+bool read_temperature_humidity(float &temp_c, float &rh_pct) {
+#ifdef ENV_USE_SHT31
+  return sht.readBoth(&temp_c, &rh_pct);
+#else
+  sensors_event_t humidity;
+  sensors_event_t temperature;
+  if (!sht.getEvent(&humidity, &temperature)) {
+    return false;
+  }
+  temp_c = temperature.temperature;
+  rh_pct = humidity.relative_humidity;
+  return true;
+#endif
 }
 
 bool init_pm25() {
@@ -582,9 +614,9 @@ bool publish_reading() {
   bool published_any = false;
 
   if (sensor_ready) {
-    sensors_event_t humidity;
-    sensors_event_t temperature;
-    if (!sht4.getEvent(&humidity, &temperature)) {
+    float temp_c;
+    float rh_pct;
+    if (!read_temperature_humidity(temp_c, rh_pct)) {
       if (++sensor_read_failures >= 3) {
         sensor_ready = false;
         sensor_read_failures = 0;
@@ -595,18 +627,17 @@ bool publish_reading() {
 
       char temp_payload[16];
       char humidity_payload[16];
-      snprintf(temp_payload, sizeof(temp_payload), "%.2f", temperature.temperature);
-      snprintf(humidity_payload, sizeof(humidity_payload), "%.2f", humidity.relative_humidity);
+      snprintf(temp_payload, sizeof(temp_payload), "%.2f", temp_c);
+      snprintf(humidity_payload, sizeof(humidity_payload), "%.2f", rh_pct);
 
       char payload[96];
       snprintf(payload, sizeof(payload), "{\"temp_c\":%s,\"rh_pct\":%s,\"health\":1}",
                temp_payload, humidity_payload);
       char summary[48];
       snprintf(summary, sizeof(summary), "%.1fF, %.0f%%RH",
-               temperature.temperature * 9.0f / 5.0f + 32.0f,
-               humidity.relative_humidity);
+               temp_c * 9.0f / 5.0f + 32.0f, rh_pct);
 
-      if (!publish_json_topic(topic_sht4x, payload, summary)) {
+      if (!publish_json_topic(topic_temp_humidity, payload, summary)) {
         return false;
       }
       published_any = true;
@@ -640,20 +671,29 @@ bool publish_reading() {
 
   if (lps_ready) {
     sensors_event_t pressure_event;
+#ifdef ENV_LPS25_PRESSURE_ONLY
+    const bool read_ok = lps25.getPressureSensor()->getEvent(&pressure_event);
+#else
     sensors_event_t temp_event;
-    if (lps25.getEvent(&pressure_event, &temp_event)) {
+    const bool read_ok = lps25.getEvent(&pressure_event, &temp_event);
+#endif
+    if (read_ok) {
       char pressure_payload[16];
-      char temp_payload_lps[16];
       snprintf(pressure_payload, sizeof(pressure_payload), "%.2f", pressure_event.pressure);
-      snprintf(temp_payload_lps, sizeof(temp_payload_lps), "%.2f", temp_event.temperature);
-
       char payload[96];
+      char summary[48];
+#ifdef ENV_LPS25_PRESSURE_ONLY
+      snprintf(payload, sizeof(payload), "{\"pressure_hpa\":%s,\"health\":1}", pressure_payload);
+      snprintf(summary, sizeof(summary), "%.1f hPa", pressure_event.pressure);
+#else
+      char temp_payload_lps[16];
+      snprintf(temp_payload_lps, sizeof(temp_payload_lps), "%.2f", temp_event.temperature);
       snprintf(payload, sizeof(payload),
                "{\"pressure_hpa\":%s,\"temp_c\":%s,\"health\":1}", pressure_payload,
                temp_payload_lps);
-      char summary[48];
       snprintf(summary, sizeof(summary), "%.1f hPa, %.1fF", pressure_event.pressure,
                temp_event.temperature * 9.0f / 5.0f + 32.0f);
+#endif
 
       if (!publish_json_topic(topic_lps25, payload, summary)) {
         return false;
